@@ -2,3 +2,7 @@
 __pycache__/
 .pytest_cache/
 .DS_Store
+
+# Music files are local only (copyright); keep the empty folder
+songs/*
+!songs/.gitkeep

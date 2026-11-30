@@ -1,90 +1,50 @@
-"""Phase 1: open the webcam, track hands, and show a debug overlay. Press q to quit."""
+"""Gesture DJ controller: tracks your hands and sends MIDI to DJ software (e.g. Serato).
+
+Pinch the on-screen button to toggle play/pause; pinch and drag the fader to set volume.
+Press q to quit.
+"""
 
 import argparse
 import sys
 import time
 
 import cv2
-import numpy as np
-from mediapipe.tasks.python.vision import HandLandmarksConnections
 
-from gestures import WRIST, pinch_ratio, wrist_height
-from tracking import HandTracker, TrackedHand
+from controls import (
+    ButtonState,
+    FaderState,
+    Rect,
+    is_hovered,
+    nudge_fader,
+    update_button,
+    update_fader,
+    update_pointers,
+)
+from midi_out import DEFAULT_PORT_NAME, MidiController, open_virtual_port
+from tracking import HandTracker
+from ui import draw_fader, draw_hand, draw_play_button, draw_pointer, draw_status, FLASH_FRAMES
 
-WINDOW_NAME = "cv_cdj - hand tracking (q to quit)"
-QUIT_KEY = ord("q")
+WINDOW_NAME = "cv_cdj (q to quit)"
 FPS_SMOOTHING = 0.9  # exponential moving average weight for the FPS readout
 
-# BGR colors
-HAND_COLORS = {"Left": (255, 170, 0), "Right": (0, 200, 255)}
-TEXT_COLOR = (255, 255, 255)
-FONT = cv2.FONT_HERSHEY_DUPLEX
+# Control layout in normalized coordinates, kept in the lower part of the frame to save your arms.
+PLAY_BUTTON = Rect(left=0.05, top=0.55, right=0.22, bottom=0.75)
+VOLUME_FADER = Rect(left=0.84, top=0.35, right=0.91, bottom=0.85)
+INITIAL_VOLUME = 0.8
 
-# Text sizing is relative to frame width so it reads the same at 720p and 1080p.
-TEXT_SCALE_PER_PIXEL = 0.7 / 1280
-MIN_TEXT_SCALE = 0.5
-PANEL_DARKEN = 0.6  # how much the box behind text darkens the video (0 = none, 1 = black)
-PANEL_PADDING = 6
-LINE_GAP = 4
-MARGIN = 10
+QUIT_KEY = ord("q")
+PLAY_KEY = ord(" ")
+VOLUME_DOWN_KEY = ord("-")
+VOLUME_UP_KEY = ord("=")
+KEY_VOLUME_STEP = 0.05
+KEY_PRESS_SECONDS = 0.1  # how long a keyboard press holds the play button down
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--camera", type=int, default=0, help="camera index (default 0)")
+    parser.add_argument("--port", default=DEFAULT_PORT_NAME, help=f"virtual MIDI port name (default {DEFAULT_PORT_NAME})")
     return parser.parse_args()
-
-
-def text_style(frame: np.ndarray) -> tuple[float, int]:
-    """Font scale and stroke thickness for this frame size."""
-    scale = max(MIN_TEXT_SCALE, frame.shape[1] * TEXT_SCALE_PER_PIXEL)
-    return scale, max(1, round(scale * 1.5))
-
-
-def line_height(frame: np.ndarray) -> int:
-    scale, thickness = text_style(frame)
-    (_, text_h), baseline = cv2.getTextSize("Ag", FONT, scale, thickness)
-    return text_h + baseline + 2 * PANEL_PADDING + LINE_GAP
-
-
-def put_text(frame: np.ndarray, text: str, origin: tuple[int, int]) -> None:
-    """Draw white text on a translucent dark box. origin is the text's top-left corner."""
-    scale, thickness = text_style(frame)
-    (text_w, text_h), baseline = cv2.getTextSize(text, FONT, scale, thickness)
-    frame_h, frame_w = frame.shape[:2]
-    left, top = origin
-    x0, y0 = max(left, 0), max(top, 0)
-    x1 = min(left + text_w + 2 * PANEL_PADDING, frame_w)
-    y1 = min(top + text_h + baseline + 2 * PANEL_PADDING, frame_h)
-    if x1 > x0 and y1 > y0:
-        panel = frame[y0:y1, x0:x1]
-        panel[:] = (panel * (1 - PANEL_DARKEN)).astype(np.uint8)
-    baseline_point = (left + PANEL_PADDING, top + PANEL_PADDING + text_h)
-    cv2.putText(frame, text, baseline_point, FONT, scale, TEXT_COLOR, thickness, cv2.LINE_AA)
-
-
-def draw_hand(frame: np.ndarray, hand: TrackedHand) -> None:
-    height, width = frame.shape[:2]
-    pixels = [(int(x * width), int(y * height)) for x, y in hand.landmarks]
-    color = HAND_COLORS.get(hand.label, TEXT_COLOR)
-    for connection in HandLandmarksConnections.HAND_CONNECTIONS:
-        cv2.line(frame, pixels[connection.start], pixels[connection.end], color, 2, cv2.LINE_AA)
-    for point in pixels:
-        cv2.circle(frame, point, 4, TEXT_COLOR, -1, cv2.LINE_AA)
-    wrist_x, wrist_y = pixels[WRIST]
-    put_text(frame, f"{hand.label} {hand.score:.2f}", (wrist_x - 40, wrist_y + 12))
-
-
-def draw_overlay(frame: np.ndarray, hands: tuple[TrackedHand, ...], fps: float) -> None:
-    step = line_height(frame)
-    put_text(frame, f"FPS {fps:4.1f}   hands {len(hands)}", (MARGIN, MARGIN))
-    for row, hand in enumerate(sorted(hands, key=lambda h: h.label), start=1):
-        put_text(
-            frame,
-            f"{hand.label:<5}  pinch {pinch_ratio(hand.landmarks):.2f}   "
-            f"height {wrist_height(hand.landmarks):.2f}",
-            (MARGIN, MARGIN + step * row),
-        )
 
 
 def open_camera(index: int) -> cv2.VideoCapture:
@@ -100,12 +60,24 @@ def open_camera(index: int) -> cv2.VideoCapture:
     return capture
 
 
-def run(camera_index: int) -> None:
+def run(camera_index: int, port_name: str) -> None:
+    try:
+        midi = MidiController(open_virtual_port(port_name))
+    except RuntimeError as error:
+        sys.exit(str(error))
+
     capture = open_camera(camera_index)
+    # Resizable window that keeps the camera's aspect ratio instead of stretching the image.
+    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+    pointers: dict = {}
+    fader = FaderState(value=INITIAL_VOLUME)
+    play_button = ButtonState()
+    key_release_at: float | None = None  # when a keyboard-triggered press should be released
+    flash_frames_left = 0
     fps = 0.0
     last_time = time.perf_counter()
     try:
-        with HandTracker() as tracker:
+        with midi, HandTracker() as tracker:
             while True:
                 ok, frame = capture.read()
                 if not ok:
@@ -114,6 +86,36 @@ def run(camera_index: int) -> None:
                 frame = cv2.flip(frame, 1)  # mirror view; also required for correct handedness
                 hands = tracker.detect(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
 
+                pointers = update_pointers(pointers, [(h.label, h.landmarks) for h in hands])
+                new_play_button = update_button(play_button, PLAY_BUTTON, pointers)
+                fader = update_fader(fader, VOLUME_FADER, pointers)
+
+                key = cv2.waitKey(1) & 0xFF
+                if key == QUIT_KEY:
+                    break
+                if key == VOLUME_DOWN_KEY:
+                    fader = nudge_fader(fader, -KEY_VOLUME_STEP)
+                elif key == VOLUME_UP_KEY:
+                    fader = nudge_fader(fader, KEY_VOLUME_STEP)
+
+                # Play button: pinch holds it down until released; space taps it for KEY_PRESS_SECONDS.
+                now_press = time.perf_counter()
+                if new_play_button.held_by and not play_button.held_by:
+                    midi.set_play_button(True)
+                    flash_frames_left = FLASH_FRAMES
+                elif play_button.held_by and not new_play_button.held_by:
+                    midi.set_play_button(False)
+                play_button = new_play_button
+                if key == PLAY_KEY and key_release_at is None and not play_button.held_by:
+                    midi.set_play_button(True)
+                    key_release_at = now_press + KEY_PRESS_SECONDS
+                    flash_frames_left = FLASH_FRAMES
+                elif key_release_at is not None and now_press >= key_release_at:
+                    midi.set_play_button(False)
+                    key_release_at = None
+                if fader.owner is not None or key in (VOLUME_DOWN_KEY, VOLUME_UP_KEY):
+                    midi.set_volume(fader.value)  # only sent when the user moves it, so Serato never jumps at startup
+
                 now = time.perf_counter()
                 instant_fps = 1.0 / max(now - last_time, 1e-6)
                 fps = instant_fps if fps == 0.0 else FPS_SMOOTHING * fps + (1 - FPS_SMOOTHING) * instant_fps
@@ -121,14 +123,18 @@ def run(camera_index: int) -> None:
 
                 for hand in hands:
                     draw_hand(frame, hand)
-                draw_overlay(frame, hands, fps)
+                draw_play_button(frame, PLAY_BUTTON, is_hovered(PLAY_BUTTON, pointers), flash_frames_left > 0)
+                draw_fader(frame, VOLUME_FADER, fader, is_hovered(VOLUME_FADER, pointers), "VOL")
+                for pointer in pointers.values():
+                    draw_pointer(frame, pointer)
+                draw_status(frame, hands, fps, port_name)
+                flash_frames_left = max(0, flash_frames_left - 1)
                 cv2.imshow(WINDOW_NAME, frame)
-                if cv2.waitKey(1) & 0xFF == QUIT_KEY:
-                    break
     finally:
         capture.release()
         cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":
-    run(parse_args().camera)
+    args = parse_args()
+    run(args.camera, args.port)
